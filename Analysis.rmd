@@ -1,0 +1,1238 @@
+---
+title: "Pollen acquisition and reproductive performance of Osmia excavata"
+author: "Shasha Zou"
+date: "2026-11-05"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE)
+rm(list = ls())
+library(DHARMa)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)
+library(vegan)
+library(lme4)# linear mixed model
+library(nlme)
+library(showtext)
+library(MuMIn)     # model selection dredge()
+library(ggpubr)#Display Pearson correlation coefficient
+library(car)#vif()
+font_add("Times", "Times New Roman.ttf")
+showtext_auto()
+```
+```{r input-data, include=FALSE}
+nesting <- read.csv("nesting_observations.csv")
+pollen  <- read.csv("pollen_taxa.csv")
+site    <- read.csv("site_environment.csv")
+
+# Derive Year and Month from round_id (e.g. 2023_May).
+nesting$Year <- as.integer(sub("_.*$", "", nesting$round_id))
+nesting$Month <- sub("^[^_]+_", "", nesting$round_id)
+pollen$Year <- as.integer(sub("_.*$", "", pollen$round_id))
+pollen$Month <- sub("^[^_]+_", "", pollen$round_id)
+fig_dir <- "figures"
+dir.create(fig_dir, showWarnings = FALSE)
+```
+## Figure 1. Landscape composition within 1 km buffer, ordered by built-up cover
+```{r}
+cover_cols <- c("built_up_plot_1000m", "trees_1000m", "shrubland_1000m","grassland_1000m","cropland_plot_1000m", "open_water_1000m","herbaceous_wetland_1000m","barren_sparse_1000m")
+# Assign Site IDs across all sites, from highest to lowest built-up cover
+fig1_data <- site[order(-site$built_up_plot_1000m, site$Code),c("habitat_type", cover_cols)]
+fig1_data$Site_ID <- factor(seq_len(nrow(fig1_data)))
+fig1_data$habitat_type <- factor(fig1_data$habitat_type,levels = c("Urban park", "Urban agriculture","Naturalised wetland"))
+# Convert the eight land-cover columns to long format for stacked bars
+fig1_data <- pivot_longer(fig1_data, all_of(cover_cols),names_to = "Land_cover", values_to = "Cover")
+cover_colors <- c("Built-up" = "#d73027", "Trees" = "#4DAF4A", "Shrubland" = "#74C476", "Grassland" = "#B2DF8A", "Cropland" = "#FFD92F", "Open water" = "#67A9CF", "Herbaceous wetland" = "#3288BD", "Barren" = "#BDBDBD")
+fig1_data$Land_cover <- factor(fig1_data$Land_cover, levels = cover_cols,labels=names(cover_colors))
+
+fig1 <- ggplot(fig1_data, aes(Site_ID, Cover * 100, fill = Land_cover)) +
+geom_col(width = 0.85, colour = "black", linewidth = 0.2,position = position_stack(reverse = TRUE)) +
+facet_grid(~ habitat_type, scales = "free_x", space = "free_x") +
+scale_fill_manual(values = cover_colors,breaks = setdiff(names(cover_colors), "Shrubland")) +
+labs(x = "Site ID", y = "Landscape composition (%, 1 km radius)",fill = "Land cover categories") +
+theme_classic(base_size = 12, base_family = "Times") +
+theme(axis.text.x = element_text(size = 9),axis.title = element_text(face = "bold"),strip.text = element_text(face = "bold"),strip.background = element_blank(),legend.text = element_text(size = 10))
+fig1
+```
+## AppendixS3-Figure 2 Pollen genus composition by sampling round，normalised to 100% within each month
+```{r}
+rounds <- c("2023_May", "2023_June", "2024_March","2024_April", "2025_March", "2025_April")
+# Keep the first available growth-form annotation for each genus
+genus_type <- pollen[order(pollen$Year), c("Genus", "growth_form")]
+genus_type <- subset(genus_type, !is.na(growth_form) & growth_form != "")
+genus_type <- genus_type[!duplicated(genus_type$Genus), ]
+# In 2025, retain species reaching 1% in at least one sample that year
+species_2025 <- unique(pollen$Species[pollen$Year == 2025 &pollen$relative_abundance >= 0.01])
+pollen_fig2 <- subset(pollen, Year != 2025 | Species %in% species_2025)
+# Within each round and genus, average only records reaching 1%
+composition <- group_by(pollen_fig2, round_id, Genus)
+composition <- summarise(composition,mean_ra = mean(relative_abundance[relative_abundance >= 0.01], na.rm = TRUE),.groups = "drop")
+composition$mean_ra[is.nan(composition$mean_ra)] <- 0
+# Normalise within each round, then apply the original annotation filter
+round_total <- ave(composition$mean_ra, composition$round_id, FUN = sum)
+composition$percent <- round(100 * composition$mean_ra / round_total, 2)
+composition <- inner_join(composition, genus_type, by = "Genus")
+composition <- subset(composition, growth_form != "Insect")
+
+# Appendix S3. Pollen genus composition (%) across the six sampling rounds
+summary_table <- pivot_wider(composition,id_cols = c(Genus, growth_form),names_from = round_id,values_from = percent,values_fill = 0)
+mean_percent <- rowMeans(summary_table[rounds])
+summary_table <- summary_table[order(-mean_percent),c("Genus", "growth_form", rounds)]
+knitr::kable(summary_table, digits = 3)
+# Figure 2. Select the ten highest-ranked genera in each sampling round
+top10 <- pivot_longer(summary_table, all_of(rounds),names_to = "round_id", values_to = "percent")
+top10 <- group_by(top10, round_id)
+top10 <- slice_max(top10, percent, n = 10, with_ties = FALSE)
+top10 <- ungroup(top10)
+top10$round_id <- factor(top10$round_id, levels = rounds,labels = c("May 2023", "June 2023", "March 2024","April 2024", "March 2025", "April 2025"))
+# Keep genera in rank order within each panel
+top10$bar_id <- factor(seq_len(nrow(top10)))
+# Position the Herb and Wood labels within each panel
+legend_data <- group_by(top10, round_id)
+legend_data <- summarise(legend_data,Herb = 0.78 * max(percent),Wood = 0.67 * max(percent),.groups = "drop")
+legend_data <- pivot_longer(legend_data, c(Herb, Wood),names_to = "growth_form", values_to = "y")
+fig2 <- ggplot(top10, aes(bar_id, percent, fill = growth_form)) +
+  geom_col(width = 0.6, colour = "black") +
+  facet_wrap(~ round_id, ncol = 2, scales = "free") +
+  scale_x_discrete(labels = setNames(top10$Genus, top10$bar_id)) +
+  scale_fill_manual(values = c(Herb = "forestgreen", Wood = "steelblue")) +
+  geom_point(data = legend_data, aes(x = 7.8, y = y, fill = growth_form),
+             inherit.aes = FALSE, shape = 22, size = 4, colour = "black") +
+  geom_text(data = legend_data, aes(x = 8.2, y = y, label = growth_form),
+            inherit.aes = FALSE, hjust = 0, family = "Times", size = 5) +
+  labs(x = "Genus", y = "Proportion (%)") +
+  theme_bw(base_family = "Times", base_size = 16) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 18, face = "italic"),
+    axis.text.y = element_text(size = 18, face = "bold"),
+    axis.title = element_text(size = 23, face = "bold"),
+    strip.text = element_text(size = 20, face = "bold", margin = margin(8, 0, 8, 0)),
+    strip.background = element_rect(fill = "gray", colour = "black"),
+    panel.grid = element_blank(),legend.position = "none")
+fig2
+```
+## figure3&4-NMDS Pollen species composition among green space type；The dissimilarity of pollen diversity, nesting initiation and reproductity between the 3 different urban space types.
+```{r}
+habitats <- c("Urban park", "Urban agriculture", "Naturalised wetland")
+# Figure 3a. Pollen species composition in 2023 and 2024
+pollen_nmds <- subset(pollen, Year %in% c(2023, 2024) &!is.na(growth_form) & growth_form != "")
+# Community matrix: one row per sample, one column per species
+wide <- pivot_wider(pollen_nmds, id_cols = sample_id, names_from = Species,values_from = relative_abundance, values_fill = 0)
+comm <- as.matrix(wide[, -1])
+rownames(comm) <- wide$sample_id
+# Use the sampling month recorded in the CSV
+Dt3 <- nesting[match(rownames(comm), nesting$sample_id),c("sample_id", "habitat_type", "Month")]
+stopifnot(identical(Dt3$sample_id, rownames(comm)))
+Dt3$habitat_type <- factor(Dt3$habitat_type, levels = habitats)
+Dt3$Month <- factor(Dt3$Month, levels = c("March", "April", "May", "June"))
+```
+
+```{r nmds-tests, echo=TRUE}
+# Bray-Curtis distance and two-dimensional NMDS
+bc <- vegdist(comm, method = "bray")
+set.seed(123)
+nmds <- metaMDS(bc, k = 2, trymax = 100, trace = FALSE)
+Dt3 <- cbind(Dt3, nmds$points)
+nmds$stress
+# PERMANOVA: overall model and sequential tests for habitat and month
+set.seed(123)
+adonis2(bc ~ habitat_type + Month, data = Dt3, permutations = 999, by = NULL)
+adonis2(bc ~ habitat_type + Month, data = Dt3, permutations = 999, by = "terms")
+# Homogeneity of multivariate dispersion
+disp_type <- betadisper(bc, Dt3$habitat_type)
+disp_time <- betadisper(bc, Dt3$Month)
+anova(disp_type)
+permutest(disp_type, permutations = 999)
+anova(disp_time)
+permutest(disp_time, permutations = 999)
+```
+
+```{r nmds-tests-following, echo=FALSE}
+nmds_plot2 <- ggplot(Dt3, aes(MDS1, MDS2, colour = habitat_type)) +
+  geom_point(aes(shape = Month), size = 1.5) +
+  stat_ellipse(aes(group = habitat_type), linetype = "solid", alpha = 0.3) +
+  scale_colour_brewer(palette = "Set1") +
+  scale_shape_manual(values = c(March = 16, April = 17, May = 18, June = 15)) +
+  labs(x = "NMDS1", y = "NMDS2", colour = "Site type",
+       shape = "Sampling time", title = "(a)") +
+  theme_bw(base_size = 14, base_family = "Times")
+
+# Figures 3b and 4. Prepare the nesting data
+dat <- subset(nesting, !(round_id == "2023_June" & Soil_occupied == 0) &!(Code == "7" & round_id == "2025_March"))
+dat$habitat_type <- factor(dat$habitat_type, levels = habitats)
+dat$Code <- factor(dat$Code)
+dat$round_id <- factor(dat$round_id)
+dat$cells_per_nest <- dat$Brood_cells / dat$Soil_occupied
+dat$cells_per_nest[!is.finite(dat$cells_per_nest)] <- 0
+dat$sqrt_cells <- sqrt(dat$cells_per_nest)
+data_species <- subset(dat, !is.na(detected_species))
+
+# Observed values by site across sampling rounds
+site_summary <- dat[c("Code", "habitat_type", "Brood_cells",
+                      "cells_per_nest", "detected_species")]
+site_summary$nest_initiation <- dat$Soil_occupied / dat$Total_tubes
+site_summary <- tidyr::pivot_longer(site_summary,
+  cols = c(nest_initiation, Brood_cells,
+           cells_per_nest, detected_species),
+  names_to = "Metric", values_to = "Value")
+site_summary <- dplyr::group_by(site_summary, Code, habitat_type, Metric)
+site_summary <- dplyr::summarise(site_summary,
+  n = sum(!is.na(Value)),
+  Mean = if (n > 0) mean(Value, na.rm = TRUE) else NA_real_,
+  Min = if (n > 0) min(Value, na.rm = TRUE) else NA_real_,
+  Max = if (n > 0) max(Value, na.rm = TRUE) else NA_real_,
+  .groups = "drop")
+knitr::kable(site_summary,digits = 3,row.names = FALSE,format.args = list(scientific = FALSE))
+```
+
+<details>
+<summary>Habitat models: random-effect sensitivity and overall tests</summary>
+
+```{r detail-1, echo=TRUE}
+# Fit models with and without the site random intercept;both models retain the sampling-round random intercept.
+# 1. Nest initiation: binomial GLMM
+m_n_full <- glmer(cbind(Soil_occupied, Total_tubes - Soil_occupied) ~
+    habitat_type + (1 | Code) + (1 | round_id),data = dat, family = binomial)
+m_n_red <- update(m_n_full, . ~ . - (1 | Code))
+# 2. Brood cell number: negative binomial GLMM
+m_b_full <- glmer.nb(Brood_cells ~ habitat_type + (1 | Code) + (1 | round_id), data = dat)
+m_b_red <- glmer.nb(Brood_cells ~ habitat_type + (1 | round_id), data = dat)
+# 3. Cells per nest: Gaussian LMM on the square-root scale
+m_c_full <- lmer(sqrt_cells ~ habitat_type + (1 | Code) + (1 | round_id),data = dat, REML = FALSE)
+m_c_red <- update(m_c_full, . ~ . - (1 | Code))
+# 4. Pollen species richness: Poisson GLMM
+m_r_full <- glmer(detected_species ~ habitat_type + (1 | Code) + (1 | round_id),data = data_species, family = poisson)
+m_r_red <- update(m_r_full, . ~ . - (1 | Code))
+```
+
+```{r habitat-comparison-helper, echo=FALSE}
+# Random-effect sensitivity: compare habitat estimates and SEs before selection
+fit_type_models <- function(fit_full, fit_reduced, name) {
+  cat("\n", name, "\n")
+
+  vc <- as.data.frame(VarCorr(fit_full))
+  site_var <- vc$vcov[vc$grp == "Code"]
+  singular <- isSingular(fit_full, tol = 1e-5)
+
+  cat("Site variance:", site_var, "\n")
+  cat("Singular fit:", singular, "\n")
+
+  full_coef <- coef(summary(fit_full))
+  red_coef <- coef(summary(fit_reduced))
+  habitat_terms <- grep("^habitat_type", rownames(full_coef), value = TRUE)
+
+  comparison <- data.frame(Full_estimate    = full_coef[habitat_terms, "Estimate"],
+    Full_SE          = full_coef[habitat_terms, "Std. Error"],
+    Reduced_estimate = red_coef[habitat_terms, "Estimate"],
+    Reduced_SE       = red_coef[habitat_terms, "Std. Error"],
+    row.names = habitat_terms)
+  print(round(comparison, 4))
+
+  cat("\nOverall habitat effect with site and round:\n")
+  print(emmeans::joint_tests(fit_full))
+  cat("\nOverall habitat effect with round only:\n")
+  print(emmeans::joint_tests(fit_reduced))
+
+  if (singular || site_var < 1e-6) {
+    cat("\nSelected model: sampling round only\n")
+    return(fit_reduced)}
+
+  cat("\nSelected model: site + sampling round\n")
+  return(fit_full)}
+
+m_n <- fit_type_models(m_n_full, m_n_red, "Nest initiation")
+m_b <- fit_type_models(m_b_full, m_b_red, "Brood cell number")
+m_c <- fit_type_models(m_c_full, m_c_red, "Cells per nest")
+m_r <- fit_type_models(m_r_full, m_r_red, "Pollen species richness")
+```
+
+</details>
+
+```{r continuation-1}
+# Figure 3b: unadjusted Wald tests for UA vs UP and NW vs UP
+richness_contrasts <- coef(summary(m_r))[-1, , drop = FALSE]
+richness_contrasts
+# Extract fitted values and SEs for each habitat on the original scale
+extract_type <- function(model, back_transform) {
+  newdat <- data.frame(habitat_type = factor(habitats, levels = habitats))
+  b <- fixef(model)
+  V <- as.matrix(vcov(model))
+  X <- model.matrix(~ habitat_type, newdat)[, names(b), drop = FALSE]
+
+  eta <- as.vector(X %*% b)
+  se_eta <- sqrt(diag(X %*% V %*% t(X)))
+
+  Value <- switch(back_transform,
+                  logit = plogis(eta), log = exp(eta), sqrt = eta^2)
+  slope <- switch(back_transform,
+                  logit = Value * (1 - Value), log = Value, sqrt = 2 * eta)
+
+  data.frame(Area = factor(c("UP", "UA", "NW"), levels = c("UP", "UA", "NW")),Value = Value,SE = abs(slope) * se_eta)}
+
+df_n <- extract_type(m_n, "logit")
+df_b <- extract_type(m_b, "log")
+df_c <- extract_type(m_c, "sqrt")
+df_r <- extract_type(m_r, "log")
+# Model panels: fitted values ± 1 SE
+point_layers <- list(aes(x = Area, y = Value),
+  geom_point(alpha = 0.5, size = 4),
+  geom_errorbar(aes(ymin = Value - SE, ymax = Value + SE), width = 0.05),
+  labs(x = NULL),
+  theme_classic(base_size = 14, base_family = "Times"))
+p1 <- ggplot(df_n) + point_layers +
+  labs(title = "(a)", y = "Nest initiation") +
+  coord_cartesian(ylim = c(0, 0.5))
+p2 <- ggplot(df_b) + point_layers +
+  labs(title = "(b)", y = "Brood cell number") +
+  coord_cartesian(ylim = c(0, 85))
+p3 <- ggplot(df_c) + point_layers +
+  labs(title = "(c)", y = "Cells per nest") +
+  coord_cartesian(ylim = c(0, 1.5))
+# Use the two model p-values printed above for the Figure 3b labels
+richness_stars <- cut(richness_contrasts[, "Pr(>|z|)"],
+                      breaks = c(-Inf, 0.001, 0.01, 0.05, Inf),
+                      labels = c("***", "**", "*", "ns"), right = FALSE)
+p4 <- ggplot(df_r) + point_layers +
+  labs(title = "(b)", y = "Pollen species richness") +
+  coord_cartesian(ylim = c(0, 8)) +
+  ggsignif::geom_signif(comparisons = list(c("UP", "UA"), c("UP", "NW")),
+    annotations = as.character(richness_stars),
+    y_position = c(6.1, 7.2), tip_length = 0.015)
+# Figure 3. Pollen composition and species richness
+fig3 <- nmds_plot2 | p4
+fig3
+# Figure 4. Nest initiation, brood cell number and cells per nest
+fig4 <- p1 | p2 | p3
+fig4
+```
+## Appendix S5:Pollen composition in March and April of 2024 and 2025
+```{r}
+# Reuse the species-level data prepared for Figure 2
+s5 <- subset(pollen_fig2, Year %in% c(2024, 2025) &
+                          Month %in% c("March", "April") &
+                          presence != "N")
+# One row per sample; keep year and month alongside the species abundances
+wide_s5 <- pivot_wider(s5, id_cols = c(sample_id, Year, Month),names_from = Species, values_from = relative_abundance, values_fill = 0)
+
+meta_s5 <- as.data.frame(wide_s5[, c("sample_id", "Year", "Month")])
+meta_s5$Year <- factor(meta_s5$Year)
+meta_s5$Month <- factor(meta_s5$Month, levels = c("March", "April"))
+
+comm_s5 <- as.matrix(wide_s5[, -(1:3)])
+rownames(comm_s5) <- meta_s5$sample_id
+# Retain species with mean relative abundance > 1% across all S5 samples
+comm_s5 <- comm_s5[, colMeans(comm_s5) > 0.01, drop = FALSE]
+```
+
+```{r interannual-tests, echo=TRUE}
+# One NMDS for all three panels
+bc_s5 <- vegdist(comm_s5, method = "bray")
+set.seed(123)
+nmds_s5 <- metaMDS(bc_s5, k = 2, trymax = 100, trace = FALSE)
+scores_s5 <- cbind(meta_s5, nmds_s5$points)
+nmds_s5$stress
+# Test month after accounting for year, and year after accounting for month
+set.seed(123)
+adonis2(bc_s5 ~ Month + Year, data = meta_s5,by = "margin", permutations = 999)
+# Check dispersion among years and among months
+disp_year_s5 <- betadisper(bc_s5, meta_s5$Year)
+disp_month_s5 <- betadisper(bc_s5, meta_s5$Month)
+anova(disp_year_s5)
+permutest(disp_year_s5, permutations = 999)
+anova(disp_month_s5)
+permutest(disp_month_s5, permutations = 999)
+```
+
+```{r interannual-tests-following, echo=FALSE}
+# Shared colours and appearance
+s5_style <- list(scale_colour_manual(values = c("2024" = "#1b9e77", "2025" = "#d95f02")),
+  labs(x = "NMDS1", y = "NMDS2", colour = "Year"),
+  theme_bw(base_size = 14, base_family = "Times"),
+  theme(aspect.ratio = 1,plot.title = element_text(hjust = 0, face = "plain"),legend.position = "right"))
+# (a) All samples: colour by year, shape by month
+p_all <- ggplot(scores_s5, aes(MDS1, MDS2, colour = Year)) +
+  geom_point(aes(shape = Month), size = 3, alpha = 0.85) +
+  stat_ellipse(aes(group = interaction(Year, Month)), alpha = 0.25) +
+  scale_shape_manual(values = c(March = 16, April = 17)) +
+  s5_style +
+  labs(title = "(a)", shape = "Month")
+# Split the existing coordinates by month once
+by_month <- split(scores_s5, scores_s5$Month)
+# Shared layers for the two smaller panels
+month_layers <- list(aes(x = MDS1, y = MDS2, colour = Year),
+  geom_point(size = 2, alpha = 0.85),
+  stat_ellipse(aes(group = Year), linewidth = 0.4, alpha = 0.25))
+
+p_march <- ggplot(by_month$March) +
+  month_layers + s5_style +
+  labs(title = "(b) March")
+
+p_april <- ggplot(by_month$April) +
+  month_layers + s5_style +
+  labs(title = "(c) April")
+# One large panel above two smaller panels
+fig_s5 <- (p_all / (p_march | p_april)) +
+  plot_layout(heights = c(1.6, 1))
+fig_s5
+```
+## Appendix S4：Relationship between nesting proportion, total offspring and the larvae per nest of Osmia
+```{r}
+dat$nesting_rate <- dat$Soil_occupied / dat$Total_tubes
+dat$log_balls <- log1p(dat$Pollen_balls)
+```
+
+```{r s4-models, echo=TRUE}
+# (a) Pollen ball number in relation to nest initiation
+s4_a <- nlme::lme(log_balls ~ nesting_rate, random = ~ 1 | round_id, data = dat)
+# (b) Cells per nest in relation to nest initiation
+s4_b <- nlme::lme(sqrt_cells ~ nesting_rate, random = ~ 1 | round_id, data = dat)
+# (c) Cells per nest in relation to pollen ball number
+s4_c <- nlme::lme(sqrt_cells ~ log_balls, random = ~ 1 | round_id, data = dat)
+summary(s4_a)$tTable
+summary(s4_b)$tTable
+summary(s4_c)$tTable
+```
+
+```{r s4-models-following, echo=FALSE}
+```
+
+<details>
+<summary>Appendix S4: residual diagnostics</summary>
+
+```{r detail-2, echo=TRUE}
+# Appendix S4. Residual diagnostics
+r_a <- residuals(s4_a, type = "normalized")
+r_b <- residuals(s4_b, type = "normalized")
+r_c <- residuals(s4_c, type = "normalized")
+
+old_par <- par(mfrow = c(3, 2))
+
+qqnorm(r_a, main = "S4a: Normal Q-Q")
+qqline(r_a)
+plot(fitted(s4_a), r_a, xlab = "Fitted values",
+     ylab = "Normalized residuals", main = "S4a")
+abline(h = 0, lty = 2)
+
+qqnorm(r_b, main = "S4b: Normal Q-Q")
+qqline(r_b)
+plot(fitted(s4_b), r_b, xlab = "Fitted values",
+     ylab = "Normalized residuals", main = "S4b")
+abline(h = 0, lty = 2)
+
+qqnorm(r_c, main = "S4c: Normal Q-Q")
+qqline(r_c)
+plot(fitted(s4_c), r_c, xlab = "Fitted values",
+     ylab = "Normalized residuals", main = "S4c")
+abline(h = 0, lty = 2)
+
+par(old_par)
+```
+
+</details>
+
+```{r continuation-2}
+# Predict over the observed range of each x variable
+nest_x <- seq(min(dat$nesting_rate), max(dat$nesting_rate), length.out = 100)
+ball_x <- seq(min(dat$Pollen_balls), max(dat$Pollen_balls), length.out = 100)
+pred_a <- as.data.frame(emmeans::emmeans(s4_a, ~ nesting_rate,at = list(nesting_rate = nest_x)))
+pred_b <- as.data.frame(emmeans::emmeans(s4_b, ~ nesting_rate,at = list(nesting_rate = nest_x)))
+pred_c <- as.data.frame(emmeans::emmeans(s4_c, ~ log_balls,at = list(log_balls = log1p(ball_x))))
+# Back-transform the fitted lines and approximate 95% confidence limits
+pred_a <- transform(pred_a, x = nesting_rate,fit = expm1(emmean),
+                    lwr = expm1(emmean - 1.96 * SE),
+                    upr = expm1(emmean + 1.96 * SE))
+pred_b <- transform(pred_b, x = nesting_rate,
+                    fit = emmean^2,
+                    lwr = pmax(0, emmean - 1.96 * SE)^2,
+                    upr = (emmean + 1.96 * SE)^2)
+pred_c <- transform(pred_c, x = ball_x,
+                    fit = emmean^2,
+                    lwr = pmax(0, emmean - 1.96 * SE)^2,
+                    upr = (emmean + 1.96 * SE)^2)
+# Shared fitted line, confidence band and theme
+s4_layers <- list(geom_ribbon(aes(ymin = lwr, ymax = upr), fill = "steelblue", alpha = 0.2),
+  geom_line(colour = "steelblue", linewidth = 1.2),
+  theme_classic(base_size = 14, base_family = "Times"),
+  theme(axis.title = element_text(size = 18, face = "bold"),
+        axis.text = element_text(size = 14),
+        plot.title = element_text(size = 16, face = "bold")))
+
+p_a <- ggplot(pred_a, aes(x, fit)) + s4_layers +
+  geom_point(data = dat, aes(nesting_rate, Pollen_balls), size = 1.5, alpha = 0.7) +
+  labs(title = "(a)", x = "Nest initiation", y = "Pollen ball number")
+
+p_b <- ggplot(pred_b, aes(x, fit)) + s4_layers +
+  geom_point(data = dat, aes(nesting_rate, cells_per_nest), size = 1.5) +
+  labs(title = "(b)", x = "Nest initiation", y = "Cells per nest")
+
+p_c <- ggplot(pred_c, aes(x, fit)) + s4_layers +
+  geom_point(data = dat, aes(Pollen_balls, cells_per_nest), size = 1.5) +
+  labs(title = "(c)", x = "Pollen ball number", y = "Cells per nest")
+
+fig_s4 <- p_a | p_b | p_c
+fig_s4
+```
+## Figure5 Relationships between pollen species richness and reproduction
+```{r}
+# (a) Nest initiation
+```
+
+<details>
+<summary>Figure 5: nest initiation model comparison</summary>
+
+```{r detail-3, echo=TRUE}
+f5_n_full <- glmer(cbind(Soil_occupied, Total_tubes - Soil_occupied) ~detected_species + (1 | Code) + (1 | round_id),data = data_species, family = binomial, na.action = na.fail)
+f5_n_reduced <- update(f5_n_full, . ~ . - (1 | Code))
+# Compare random effects, model fit and fixed-effect coefficients
+VarCorr(f5_n_full)
+isSingular(f5_n_full, tol = 1e-5)
+AIC(f5_n_full, f5_n_reduced)
+data.frame(full = coef(summary(f5_n_full)),reduced = coef(summary(f5_n_reduced)))
+# Retain site and sampling round: site variance is not near zero
+f5_n <- f5_n_full
+```
+
+</details>
+
+```{r continuation-3, echo=TRUE}
+coef(summary(f5_n))
+MuMIn::r.squaredGLMM(f5_n)
+# (b) Brood cell number
+```
+
+<details>
+<summary>Figure 5: brood cell number model comparison</summary>
+
+```{r detail-4, echo=TRUE}
+f5_b_full <- glmer.nb(Brood_cells ~ detected_species + (1 | Code) + (1 | round_id),data = data_species, na.action = na.fail)
+# Fit separately so that NB dispersion is re-estimated
+f5_b_reduced <- glmer.nb(Brood_cells ~ detected_species + (1 | round_id),data = data_species, na.action = na.fail)
+VarCorr(f5_b_full)
+isSingular(f5_b_full, tol = 1e-5)
+AIC(f5_b_full, f5_b_reduced)
+data.frame(full = coef(summary(f5_b_full)),reduced = coef(summary(f5_b_reduced)))
+# Retain site and sampling round: site variance is not near zero
+f5_b <- f5_b_full
+```
+
+</details>
+
+```{r continuation-4, echo=TRUE}
+coef(summary(f5_b))
+MuMIn::r.squaredGLMM(f5_b)
+# (c) Cells per nest
+```
+
+<details>
+<summary>Figure 5: cells per nest model comparison</summary>
+
+```{r detail-5, echo=TRUE}
+f5_c_full <- lmerTest::lmer(sqrt_cells ~ detected_species + (1 | Code) + (1 | round_id),data = data_species, REML = FALSE, na.action = na.fail)
+f5_c_reduced <- update(f5_c_full, . ~ . - (1 | Code))
+
+VarCorr(f5_c_full)
+isSingular(f5_c_full, tol = 1e-5)
+AIC(f5_c_full, f5_c_reduced)
+data.frame(full = coef(summary(f5_c_full)),reduced = coef(summary(f5_c_reduced)))
+# Remove site: its variance is zero and the coefficients remain unchanged
+f5_c <- f5_c_reduced
+```
+
+</details>
+
+```{r continuation-5, echo=TRUE}
+coef(summary(f5_c))
+MuMIn::r.squaredGLMM(f5_c)
+```
+
+```{r figure5-predictions, echo=FALSE}
+# Predictions and 95% confidence intervals
+xseq <- seq(min(data_species$detected_species),max(data_species$detected_species),length.out = 120)
+# Nest initiation: inverse-logit transformation
+pred_n <- as.data.frame(confint(emmeans::emmeans(f5_n, ~ detected_species,at = list(detected_species = xseq)),type = "link"))
+pred_n$fit <- plogis(pred_n$emmean)
+pred_n$lwr <- plogis(pred_n$asymp.LCL)
+pred_n$upr <- plogis(pred_n$asymp.UCL)
+# Brood cell number: inverse-log transformation
+pred_b <- as.data.frame(confint(emmeans::emmeans(f5_b, ~ detected_species,at = list(detected_species = xseq)),type = "link"))
+pred_b$fit <- exp(pred_b$emmean)
+pred_b$lwr <- exp(pred_b$asymp.LCL)
+pred_b$upr <- exp(pred_b$asymp.UCL)
+# Cells per nest: back-transform from the square-root scale
+pred_c <- as.data.frame(confint(emmeans::emmeans(f5_c, ~ detected_species,at = list(detected_species = xseq))))
+pred_c$fit <- pred_c$emmean^2
+pred_c$lwr <- pmax(0, pred_c$lower.CL)^2
+pred_c$upr <- pmax(0, pred_c$upper.CL)^2
+# Plot
+plot_color <- "steelblue"
+p5_n <- ggplot(data_species,aes(x = detected_species, y = Soil_occupied / Total_tubes)) +
+  geom_point(size = 2, alpha = 0.7) +
+  geom_ribbon(data = pred_n,aes(x = detected_species, ymin = lwr, ymax = upr),inherit.aes = FALSE, fill = plot_color, alpha = 0.18) +
+  geom_line(data = pred_n, aes(y = fit),color = plot_color, linewidth = 1.1) +
+  labs(x = "Pollen species richness", y = "Nest initiation",title = "(a)") +
+  theme_classic(base_size = 14, base_family = "Times")
+
+p5_b <- ggplot(data_species, aes(x = detected_species, y = Brood_cells)) +
+  geom_point(size = 2, alpha = 0.7) +
+  geom_ribbon(data = pred_b,
+    aes(x = detected_species, ymin = lwr, ymax = upr),
+    inherit.aes = FALSE, fill = plot_color, alpha = 0.18) +
+  geom_line(data = pred_b, aes(y = fit),color = plot_color, linewidth = 1.1) +
+  labs(x = "Pollen species richness", y = "Brood cell number",title = "(b)") +
+  theme_classic(base_size = 14, base_family = "Times")
+
+p5_c <- ggplot(data_species, aes(x = detected_species, y = cells_per_nest)) +
+  geom_point(size = 2, alpha = 0.7) +
+  geom_ribbon(data = pred_c,aes(x = detected_species, ymin = lwr, ymax = upr),inherit.aes = FALSE, fill = plot_color, alpha = 0.18) +
+  geom_line(data = pred_c, aes(y = fit),color = plot_color, linewidth = 1.1) +
+  labs(x = "Pollen species richness", y = "Cells per nest",title = "(c)") +
+  theme_classic(base_size = 14, base_family = "Times")
+
+fig5 <- (p5_n | p5_b | p5_c) &
+  theme(axis.title = element_text(size = 18, family = "Times",face = "bold"),
+    axis.text = element_text(size = 14, family = "Times"),
+    plot.title = element_text(size = 16, family = "Times",face = "bold"))
+fig5
+
+ggsave(filename = "Figure5.pdf",plot = fig5,path = fig_dir,width = 12, height = 4, units = "in",device = cairo_pdf)
+```
+
+## Appendix S7:Collinearity among landscape predictors within 1 km
+```{r}
+s7 <- data.frame(Code           = site$Code,
+  built_up       = site$built_up_model_1000m,
+  greenspace     = site$greenspace_model_1000m,
+  cropland       = site$cropland_model_1000m,
+  trees          = site$trees_1000m,
+  grassland      = site$grassland_1000m,
+  open_water     = site$open_water_1000m,
+  wetland        = site$herbaceous_wetland_1000m,
+  barren         = site$barren_sparse_1000m,
+  log_population = log(site$population_density_1000m),
+  log_nightlight = log(site$nightlight_1000m))
+```
+
+```{r vif-screening, echo=TRUE}
+# VIF screening on the site-by-round observations used for modelling
+vif_data <- merge(dat[c("Code", "Pollen_balls")], s7, by = "Code")
+
+vif_full <- lm(Pollen_balls ~ built_up + greenspace + cropland + trees + grassland +
+    open_water + wetland + barren + log_population + log_nightlight,data = vif_data)
+round(car::vif(vif_full), 2)
+# Retain built-up cover and remove greenspace, cropland and tree cover
+vif_reduced <- update(vif_full, . ~ . - greenspace - cropland - trees)
+round(car::vif(vif_reduced), 2)
+```
+
+```{r vif-screening-following, echo=FALSE}
+# S7a. Pairwise relationships among built-up, greenspace and cropland cover
+scatter_layers <- list(geom_point(size = 2),
+  geom_smooth(method = "lm", formula = y ~ x, se = TRUE),
+  ggpubr::stat_cor(method = "pearson",
+                   r.accuracy = 0.01, p.accuracy = 0.001,
+                   label.x.npc = "left", label.y.npc = "top"),
+  theme_classic(base_size = 14, base_family = "Times"))
+
+p_bg <- ggplot(s7, aes(built_up, greenspace)) + scatter_layers +
+  labs(x = "Built-up proportion", y = "Greenspace proportion")
+
+p_cg <- ggplot(s7, aes(cropland, greenspace)) + scatter_layers +
+  labs(x = "Cropland proportion", y = "Greenspace proportion")
+
+p_bc <- ggplot(s7, aes(built_up, cropland)) + scatter_layers +
+  labs(x = "Built-up proportion", y = "Cropland proportion")
+
+fig_s7a <- p_bg | p_cg | p_bc
+fig_s7a
+# S7b. Pearson correlation matrix for the seven retained predictors
+vars_corr <- s7[c("built_up", "grassland", "open_water", "wetland",
+                  "barren", "log_population", "log_nightlight")]
+
+names(vars_corr) <- c("Built-up", "Grassland", "Open water", "Herbaceous wetland",
+                      "Barren / sparse", "log Population", "log Nighttime light")
+
+corr_mat <- cor(vars_corr, method = "pearson", use = "pairwise.complete.obs")
+round(corr_mat, 2)
+```
+## Table 1 (1 km) and Appendix S8 (600 m). Landscape model selection
+```{r}
+# Prepare the 600 m predictors using the same names as in s7
+s600 <- data.frame(Code           = site$Code,
+  built_up       = site$built_up_model_600m,
+  grassland      = site$grassland_600m,
+  open_water     = site$open_water_600m,
+  wetland        = site$herbaceous_wetland_600m,
+  barren         = site$barren_sparse_600m,
+  log_population = log(site$population_density_600m),
+  log_nightlight = log(site$nightlight_600m))
+# Attach the seven predictors to the nesting observations by site
+predictors <- c("built_up", "grassland", "open_water", "wetland",
+                "barren", "log_population", "log_nightlight")
+d1km <- cbind(dat, s7[match(dat$Code, s7$Code), predictors])
+d600 <- cbind(dat, s600[match(dat$Code, s600$Code), predictors])
+rich1_data   <- subset(d1km, !is.na(detected_species))
+rich600_data <- subset(d600, !is.na(detected_species))
+
+```
+
+### Table 1a. Nest initiation at 1 km
+
+```{r}
+
+# 1. Full model vs reduced model
+```
+
+<details>
+<summary>Nest (1km): random-effect sensitivity</summary>
+
+```{r detail-6, echo=TRUE}
+nest_1km_full <- glmer(cbind(Soil_occupied, Total_tubes - Soil_occupied) ~
+    built_up + grassland + open_water + wetland + barren +
+    log_population + log_nightlight + (1 | Code) + (1 | round_id),
+  data = d1km, family = binomial, na.action = na.fail)
+nest_1km_reduced <- update(nest_1km_full, . ~ . - (1 | Code))
+# Inspect the site variance, singularity and model fit
+as.data.frame(VarCorr(nest_1km_full))   # vcov is the variance
+isSingular(nest_1km_full, tol = 1e-5)
+AIC(nest_1km_full, nest_1km_reduced)
+logLik(nest_1km_full)
+logLik(nest_1km_reduced)
+# Compare landscape estimates, SEs and p-values on the same observations
+full_coef <- coef(summary(nest_1km_full))[predictors, ]
+reduced_coef <- coef(summary(nest_1km_reduced))[predictors, ]
+
+data.frame(estimate_full    = full_coef[, "Estimate"],
+  estimate_reduced = reduced_coef[, "Estimate"],
+  SE_full          = full_coef[, "Std. Error"],
+  SE_reduced       = reduced_coef[, "Std. Error"],
+  p_full           = full_coef[, "Pr(>|z|)"],
+  p_reduced        = reduced_coef[, "Pr(>|z|)"])# The site variance is appreciable and the full model has lower AIC.
+nest_1km <- nest_1km_full# Retain both site and sampling round for nest initiation.
+# 2. Rank candidate models with zero to four landscape predictors
+```
+
+</details>
+
+```{r continuation-6, echo=TRUE}
+nest_1km_selection <- MuMIn::dredge(nest_1km, rank = "AICc", m.lim = c(0, 4))
+good_nest_1km <- MuMIn::get.models(nest_1km_selection, subset = delta < 2)
+# 3. Display models with delta AICc < 2, retaining weights
+nest_1km_top <- as.data.frame(nest_1km_selection)
+nest_1km_top <- subset(nest_1km_top,delta < 2,select = c(AICc, delta, weight))
+round(nest_1km_top, 3)
+# 4. Show the summaries of up to three top-ranked models for Table 1
+best_nest_1km <- head(good_nest_1km, 3)
+lapply(best_nest_1km, function(model) coef(summary(model)))
+# 5. Check VIFs for every model with delta AICc < 2
+for (i in seq_along(good_nest_1km)) {
+  model <- good_nest_1km[[i]]
+  variables <- names(fixef(model))[-1]  # Exclude the intercept
+  cat("\nNest initiation, 1 km | Rank", i,"| delta AICc =", round(nest_1km_top$delta[i], 2),"| weight =", round(nest_1km_top$weight[i], 3),"| VIF\n")
+  print(confint(model, parm = "beta_", method = "Wald"))
+  if (length(variables) == 0) {
+    cat("Intercept-only model: VIF not applicable\n")
+  } else if (length(variables) == 1) {
+    print(setNames(1, variables))
+  } else {
+    print(round(car::vif(model), 2))}}
+if (length(good_nest_1km) > 1) {
+  nest_1km_avg <- MuMIn::model.avg(good_nest_1km, rank = "AICc")
+  print(summary(nest_1km_avg)$coefmat.subset)
+  print(confint(nest_1km_avg, full = FALSE))}# Conditional model average across all selected models
+
+```
+
+### Table 1b. Brood cell number at 1 km
+
+```{r}
+
+std1 <- d1km
+std1[predictors] <- scale(d1km[predictors])
+
+```
+
+<details>
+<summary>Brood (1km): random-effect sensitivity</summary>
+
+```{r detail-7, echo=TRUE}
+brood_1km_full <- glmer.nb(Brood_cells ~ built_up + grassland + open_water + wetland +barren + log_population + log_nightlight +(1 | Code) + (1 | round_id),data = std1, na.action = na.fail)
+
+brood_1km_reduced <- glmer.nb(Brood_cells ~ built_up + grassland + open_water + wetland +barren + log_population + log_nightlight + (1 | round_id),data = std1, na.action = na.fail)
+
+as.data.frame(VarCorr(brood_1km_full))
+isSingular(brood_1km_full, tol = 1e-5)
+AIC(brood_1km_full, brood_1km_reduced)
+logLik(brood_1km_full)
+logLik(brood_1km_reduced)
+
+full_coef <- coef(summary(brood_1km_full))[predictors, ]
+reduced_coef <- coef(summary(brood_1km_reduced))[predictors, ]
+
+data.frame(estimate_full    = full_coef[, "Estimate"],
+  estimate_reduced = reduced_coef[, "Estimate"],
+  SE_full          = full_coef[, "Std. Error"],
+  SE_reduced       = reduced_coef[, "Std. Error"],
+  p_full           = full_coef[, "Pr(>|z|)"],
+  p_reduced        = reduced_coef[, "Pr(>|z|)"])
+# The model with site and sampling-round random intercepts failed to converge using predictors in their original units, so both structures were compared using standardised predictors. Site variance was effectively zero (3.90e-11). Removing site left the log-likelihood and fixed-effect estimates essentially unchanged, reduced AIC by 2, and preserved the main conclusions despite changes in SEs. Retain sampling round only and refit in the original units.
+brood_1km <- glmer.nb(Brood_cells ~ built_up + grassland + open_water + wetland +barren + log_population + log_nightlight + (1 | round_id),data = d1km, na.action = na.fail)
+
+```
+
+</details>
+
+```{r continuation-7, echo=TRUE}
+brood_1km_selection <- MuMIn::dredge(brood_1km, rank = "AICc", m.lim = c(0, 4))
+good_brood_1km <- MuMIn::get.models(brood_1km_selection, subset = delta < 2)
+
+brood_1km_top <- as.data.frame(brood_1km_selection)
+brood_1km_top <- subset(brood_1km_top, delta < 2, select = c(AICc, delta, weight))
+round(brood_1km_top, 3)
+
+best_brood_1km <- head(good_brood_1km, 3)
+lapply(best_brood_1km, function(model) coef(summary(model)))
+
+for (i in seq_along(good_brood_1km)) {
+  model <- good_brood_1km[[i]]
+  variables <- names(fixef(model))[-1]
+cat("\nBrood cell number, 1 km | Rank", i,
+    "| delta AICc =", round(brood_1km_top$delta[i], 2),
+    "| weight =", round(brood_1km_top$weight[i], 3),
+    "| VIF\n")
+print(confint(model, parm = "beta_", method = "Wald"))
+if (length(variables) == 0) {
+    cat("Intercept-only model: VIF not applicable\n")
+  } else if (length(variables) == 1) {
+    print(setNames(1, variables))
+  } else {
+    print(round(car::vif(model), 2))}}
+
+if (length(good_brood_1km) > 1) {
+  brood_1km_avg <- MuMIn::model.avg(good_brood_1km, rank = "AICc")
+  print(summary(brood_1km_avg)$coefmat.subset)
+  print(confint(brood_1km_avg, full = FALSE))}
+```
+
+### Table 1c. Cells per nest at 1 km
+
+```{r}
+
+```
+
+<details>
+<summary>Cells (1km): random-effect sensitivity</summary>
+
+```{r detail-8, echo=TRUE}
+cells_1km_full <- lmerTest::lmer(sqrt_cells ~ built_up + grassland + open_water + wetland +barren + log_population + log_nightlight + (1 | Code) + (1 | round_id),data = d1km, REML = FALSE, na.action = na.fail)
+cells_1km_reduced <- update(cells_1km_full, . ~ . - (1 | Code))
+
+as.data.frame(VarCorr(cells_1km_full))
+isSingular(cells_1km_full, tol = 1e-5)
+AIC(cells_1km_full, cells_1km_reduced)
+logLik(cells_1km_full)
+logLik(cells_1km_reduced)
+
+full_coef <- coef(summary(cells_1km_full))[predictors, ]
+reduced_coef <- coef(summary(cells_1km_reduced))[predictors, ]
+
+data.frame(estimate_full    = full_coef[, "Estimate"],
+  estimate_reduced = reduced_coef[, "Estimate"],
+  SE_full          = full_coef[, "Std. Error"],
+  SE_reduced       = reduced_coef[, "Std. Error"],
+  p_full           = full_coef[, "Pr(>|t|)"],
+  p_reduced        = reduced_coef[, "Pr(>|t|)"])
+
+cells_1km <- cells_1km_reduced
+
+```
+
+</details>
+
+```{r continuation-8, echo=TRUE}
+cells_1km_selection <- MuMIn::dredge(cells_1km, rank = "AICc", m.lim = c(0, 4))
+good_cells_1km <- MuMIn::get.models(cells_1km_selection, subset = delta < 2)
+
+cells_1km_top <- as.data.frame(cells_1km_selection)
+cells_1km_top <- subset(cells_1km_top, delta < 2, select = c(AICc, delta, weight))
+round(cells_1km_top, 3)
+
+best_cells_1km <- head(good_cells_1km, 3)
+lapply(best_cells_1km, function(model) coef(summary(model)))
+
+for (i in seq_along(good_cells_1km)) {
+  model <- good_cells_1km[[i]]
+  variables <- names(fixef(model))[-1]
+cat("\nCells per nest, 1 km | Rank", i,"| delta AICc =", round(cells_1km_top$delta[i], 2),"| weight =", round(cells_1km_top$weight[i], 3),"| VIF\n")
+print(confint(model, parm = "beta_", method = "Wald"))
+  if (length(variables) == 0) {
+    cat("Intercept-only model: VIF not applicable\n")
+  } else if (length(variables) == 1) {
+    print(setNames(1, variables))
+  } else {
+    print(round(car::vif(model), 2))}}
+
+if (length(good_cells_1km) > 1) {
+  cells_1km_avg <- MuMIn::model.avg(good_cells_1km, rank = "AICc")
+  print(summary(cells_1km_avg)$coefmat.subset)
+    print(confint(cells_1km_avg, full = FALSE))}
+```
+
+### Table 1d. Pollen species richness at 1 km
+
+```{r}
+
+```
+
+<details>
+<summary>Rich (1km): random-effect sensitivity</summary>
+
+```{r detail-9, echo=TRUE}
+rich_1km_full <- glmer(detected_species ~ built_up + grassland + open_water + wetland +barren + log_population + log_nightlight +(1 | Code) + (1 | round_id),data = rich1_data, family = poisson, na.action = na.fail)
+
+rich_1km_reduced <- update(rich_1km_full, . ~ . - (1 | Code))
+
+as.data.frame(VarCorr(rich_1km_full))
+isSingular(rich_1km_full, tol = 1e-5)
+AIC(rich_1km_full, rich_1km_reduced)
+logLik(rich_1km_full)
+logLik(rich_1km_reduced)
+
+full_coef <- coef(summary(rich_1km_full))[predictors, ]
+reduced_coef <- coef(summary(rich_1km_reduced))[predictors, ]
+
+data.frame(estimate_full    = full_coef[, "Estimate"],
+  estimate_reduced = reduced_coef[, "Estimate"],
+  SE_full          = full_coef[, "Std. Error"],
+  SE_reduced       = reduced_coef[, "Std. Error"],
+  p_full           = full_coef[, "Pr(>|z|)"],
+  p_reduced        = reduced_coef[, "Pr(>|z|)"])
+
+rich_1km <- rich_1km_reduced
+
+```
+
+</details>
+
+```{r continuation-9, echo=TRUE}
+rich_1km_selection <- MuMIn::dredge(rich_1km, rank = "AICc", m.lim = c(0, 4))
+good_rich_1km <- MuMIn::get.models(rich_1km_selection, subset = delta < 2)
+rich_1km_top <- as.data.frame(rich_1km_selection)
+rich_1km_top <- subset(rich_1km_top, delta < 2, select = c(AICc, delta, weight))
+round(rich_1km_top, 3)
+best_rich_1km <- head(good_rich_1km, 3)
+lapply(best_rich_1km, function(model) coef(summary(model)))
+
+for (i in seq_along(good_rich_1km)) {
+  model <- good_rich_1km[[i]]
+  variables <- names(fixef(model))[-1]
+cat("\nPollen species richness, 1 km | Rank", i,
+    "| delta AICc =", round(rich_1km_top$delta[i], 2),
+    "| weight =", round(rich_1km_top$weight[i], 3),
+    "| VIF\n")
+print(confint(model, parm = "beta_", method = "Wald"))
+  if (length(variables) == 0) {
+    cat("Intercept-only model: VIF not applicable\n")
+  } else if (length(variables) == 1) {
+    print(setNames(1, variables))
+  } else {
+    print(round(car::vif(model), 2))}}
+
+if (length(good_rich_1km) > 1) {
+  rich_1km_avg <- MuMIn::model.avg(good_rich_1km, rank = "AICc")
+  print(summary(rich_1km_avg)$coefmat.subset)
+    print(confint(rich_1km_avg, full = FALSE))}
+```
+## Appendix S8 (600 m)
+```{r}
+```
+
+### Appendix S8a. Nest initiation at 600 m
+
+```{r}
+
+```
+
+<details>
+<summary>Nest (600): random-effect sensitivity</summary>
+
+```{r detail-10, echo=TRUE}
+nest_600_full <- glmer(cbind(Soil_occupied, Total_tubes - Soil_occupied) ~built_up + grassland + open_water + wetland + barren + log_population + log_nightlight + (1 | Code) + (1 | round_id),data = d600, family = binomial, na.action = na.fail)
+nest_600_reduced <- update(nest_600_full, . ~ . - (1 | Code))
+as.data.frame(VarCorr(nest_600_full))
+isSingular(nest_600_full, tol = 1e-5)
+AIC(nest_600_full, nest_600_reduced)
+logLik(nest_600_full)
+logLik(nest_600_reduced)
+full_coef <- coef(summary(nest_600_full))[predictors, ]
+reduced_coef <- coef(summary(nest_600_reduced))[predictors, ]
+data.frame(estimate_full    = full_coef[, "Estimate"],
+  estimate_reduced = reduced_coef[, "Estimate"],
+  SE_full          = full_coef[, "Std. Error"],
+  SE_reduced       = reduced_coef[, "Std. Error"],
+  p_full           = full_coef[, "Pr(>|z|)"],
+  p_reduced        = reduced_coef[, "Pr(>|z|)"])
+nest_600 <- nest_600_full
+```
+
+</details>
+
+```{r continuation-10, echo=TRUE}
+nest_600_selection <- MuMIn::dredge(nest_600, rank = "AICc", m.lim = c(0, 4))
+good_nest_600 <- MuMIn::get.models(nest_600_selection, subset = delta < 2)
+nest_600_top <- as.data.frame(nest_600_selection)
+nest_600_top <- nest_600_top[nest_600_top$delta < 2, c("AICc", "delta", "weight")]
+round(nest_600_top, 3)
+best_nest_600 <- head(good_nest_600, 3)
+lapply(best_nest_600, function(model) coef(summary(model)))
+for (i in seq_along(good_nest_600)) {
+  model <- good_nest_600[[i]]
+  variables <- names(fixef(model))[-1]
+cat("\nNest initiation, 600 m | Rank", i,
+      "| delta AICc =", round(nest_600_top$delta[i], 2),
+      "| weight =", round(nest_600_top$weight[i], 3),
+      "| VIF\n")
+print(confint(model, parm = "beta_", method = "Wald"))
+if (length(variables) == 0) {
+    cat("Intercept-only model: VIF not applicable\n")
+  } else if (length(variables) == 1) {
+    print(setNames(1, variables))
+  } else {
+    print(round(car::vif(model), 2))}}
+if (length(good_nest_600) > 1) {
+  nest_600_avg <- MuMIn::model.avg(good_nest_600, rank = "AICc")
+  print(summary(nest_600_avg)$coefmat.subset)
+    print(confint(nest_600_avg, full = FALSE))}
+```
+
+### Appendix S8b. Brood cell number at 600 m
+
+```{r}
+
+std6 <- d600
+std6[predictors] <- scale(d600[predictors])
+
+```
+
+<details>
+<summary>Brood (600): random-effect sensitivity</summary>
+
+```{r detail-11, echo=TRUE}
+brood_600_full <- glmer.nb(Brood_cells ~ built_up + grassland + open_water + wetland +barren + log_population + log_nightlight +(1 | Code) + (1 | round_id),data = std6, na.action = na.fail)
+brood_600_reduced <- glmer.nb(Brood_cells ~ built_up + grassland + open_water + wetland +barren + log_population + log_nightlight + (1 | round_id),data = std6, na.action = na.fail)
+as.data.frame(VarCorr(brood_600_full))
+isSingular(brood_600_full, tol = 1e-5)
+AIC(brood_600_full, brood_600_reduced)
+logLik(brood_600_full)
+logLik(brood_600_reduced)
+full_coef <- coef(summary(brood_600_full))[predictors, ]
+reduced_coef <- coef(summary(brood_600_reduced))[predictors, ]
+data.frame(estimate_full    = full_coef[, "Estimate"],
+  estimate_reduced = reduced_coef[, "Estimate"],
+  SE_full          = full_coef[, "Std. Error"],
+  SE_reduced       = reduced_coef[, "Std. Error"],
+  p_full           = full_coef[, "Pr(>|z|)"],
+  p_reduced        = reduced_coef[, "Pr(>|z|)"])
+
+brood_600 <- glmer.nb(Brood_cells ~ built_up + grassland + open_water + wetland +barren + log_population + log_nightlight + (1 | round_id),data = d600, na.action = na.fail)
+```
+
+</details>
+
+```{r continuation-11, echo=TRUE}
+brood_600_selection <- MuMIn::dredge(brood_600, rank = "AICc", m.lim = c(0, 4))
+good_brood_600 <- MuMIn::get.models(brood_600_selection, subset = delta < 2)
+brood_600_top <- as.data.frame(brood_600_selection)
+brood_600_top <- brood_600_top[brood_600_top$delta < 2, c("AICc", "delta", "weight")]
+round(brood_600_top, 3)
+best_brood_600 <- head(good_brood_600, 3)
+lapply(best_brood_600, function(model) coef(summary(model)))
+
+for (i in seq_along(good_brood_600)) {
+  model <- good_brood_600[[i]]
+  variables <- names(fixef(model))[-1]
+cat("\nBrood cell number, 600 m | Rank", i,
+      "| delta AICc =", round(brood_600_top$delta[i], 2),
+      "| weight =", round(brood_600_top$weight[i], 3),
+      "| VIF\n")
+print(confint(model, parm = "beta_", method = "Wald"))
+if (length(variables) == 0) {
+    cat("Intercept-only model: VIF not applicable\n")
+  } else if (length(variables) == 1) {
+    print(setNames(1, variables))
+  } else {
+    print(round(car::vif(model), 2))}}
+if (length(good_brood_600) > 1) {
+brood_600_avg <- MuMIn::model.avg(good_brood_600, rank = "AICc")
+print(summary(brood_600_avg)$coefmat.subset)
+  print(confint(brood_600_avg, full = FALSE))}
+```
+
+### Appendix S8c. Cells per nest at 600 m
+
+```{r}
+
+```
+
+<details>
+<summary>Cells (600): random-effect sensitivity</summary>
+
+```{r detail-12, echo=TRUE}
+cells_600_full <- lmerTest::lmer(sqrt_cells ~ built_up + grassland + open_water + wetland +barren + log_population + log_nightlight +(1 | Code) + (1 | round_id),data = d600, REML = FALSE, na.action = na.fail)
+cells_600_reduced <- update(cells_600_full, . ~ . - (1 | Code))
+
+as.data.frame(VarCorr(cells_600_full))
+isSingular(cells_600_full, tol = 1e-5)
+AIC(cells_600_full, cells_600_reduced)
+logLik(cells_600_full)
+logLik(cells_600_reduced)
+
+full_coef <- coef(summary(cells_600_full))[predictors, ]
+reduced_coef <- coef(summary(cells_600_reduced))[predictors, ]
+
+data.frame(estimate_full    = full_coef[, "Estimate"],
+  estimate_reduced = reduced_coef[, "Estimate"],
+  SE_full          = full_coef[, "Std. Error"],
+  SE_reduced       = reduced_coef[, "Std. Error"],
+  p_full           = full_coef[, "Pr(>|t|)"],
+  p_reduced        = reduced_coef[, "Pr(>|t|)"])
+cells_600 <- cells_600_reduced
+```
+
+</details>
+
+```{r continuation-12, echo=TRUE}
+cells_600_selection <- MuMIn::dredge(cells_600, rank = "AICc", m.lim = c(0, 4))
+good_cells_600 <- MuMIn::get.models(cells_600_selection, subset = delta < 2)
+cells_600_top <- as.data.frame(cells_600_selection)
+cells_600_top <- cells_600_top[cells_600_top$delta < 2, c("AICc", "delta", "weight")]
+round(cells_600_top, 3)
+best_cells_600 <- head(good_cells_600, 3)
+lapply(best_cells_600, function(model) coef(summary(model)))
+for (i in seq_along(good_cells_600)) {
+  model <- good_cells_600[[i]]
+  variables <- names(fixef(model))[-1]
+cat("\nCells per nest, 600 m | Rank", i,
+      "| delta AICc =", round(cells_600_top$delta[i], 2),
+      "| weight =", round(cells_600_top$weight[i], 3),
+      "| VIF\n")
+print(confint(model, parm = "beta_", method = "Wald"))
+if (length(variables) == 0) {
+    cat("Intercept-only model: VIF not applicable\n")
+  } else if (length(variables) == 1) {
+    print(setNames(1, variables))
+  } else {
+    print(round(car::vif(model), 2))}}
+if (length(good_cells_600) > 1) {
+  cells_600_avg <- MuMIn::model.avg(good_cells_600, rank = "AICc")
+  print(summary(cells_600_avg)$coefmat.subset)
+    print(confint(cells_600_avg, full = FALSE))}
+```
+
+### Appendix S8d. Pollen species richness at 600 m
+
+```{r}
+
+```
+
+<details>
+<summary>Rich (600): random-effect sensitivity</summary>
+
+```{r detail-13, echo=TRUE}
+rich_600_full <- glmer(detected_species ~ built_up + grassland + open_water + wetland +barren + log_population + log_nightlight +(1 | Code) + (1 | round_id),data = rich600_data, family = poisson, na.action = na.fail)
+rich_600_reduced <- update(rich_600_full, . ~ . - (1 | Code))
+as.data.frame(VarCorr(rich_600_full))
+isSingular(rich_600_full, tol = 1e-5)
+AIC(rich_600_full, rich_600_reduced)
+logLik(rich_600_full)
+logLik(rich_600_reduced)
+
+full_coef <- coef(summary(rich_600_full))[predictors, ]
+reduced_coef <- coef(summary(rich_600_reduced))[predictors, ]
+
+data.frame(estimate_full    = full_coef[, "Estimate"],
+  estimate_reduced = reduced_coef[, "Estimate"],
+  SE_full          = full_coef[, "Std. Error"],
+  SE_reduced       = reduced_coef[, "Std. Error"],
+  p_full           = full_coef[, "Pr(>|z|)"],
+  p_reduced        = reduced_coef[, "Pr(>|z|)"])
+rich_600 <- rich_600_reduced
+```
+
+</details>
+
+```{r continuation-13, echo=TRUE}
+rich_600_selection <- MuMIn::dredge(rich_600, rank = "AICc", m.lim = c(0, 4))
+good_rich_600 <- MuMIn::get.models(rich_600_selection, subset = delta < 2)
+
+rich_600_top <- as.data.frame(rich_600_selection)
+rich_600_top <- rich_600_top[rich_600_top$delta < 2, c("AICc", "delta", "weight")]
+round(rich_600_top, 3)
+best_rich_600 <- head(good_rich_600, 3)
+lapply(best_rich_600, function(model) coef(summary(model)))
+
+for (i in seq_along(good_rich_600)) {
+  model <- good_rich_600[[i]]
+  variables <- names(fixef(model))[-1]
+cat("\nPollen species richness, 600 m | Rank", i,
+      "| delta AICc =", round(rich_600_top$delta[i], 2),
+      "| weight =", round(rich_600_top$weight[i], 3),
+      "| VIF\n")
+print(confint(model, parm = "beta_", method = "Wald"))
+if (length(variables) == 0) {
+    cat("Intercept-only model: VIF not applicable\n")
+  } else if (length(variables) == 1) {
+    print(setNames(1, variables))
+  } else {
+    print(round(car::vif(model), 2))}}
+if (length(good_rich_600) > 1) {
+  rich_600_avg <- MuMIn::model.avg(good_rich_600, rank = "AICc")
+  print(summary(rich_600_avg)$coefmat.subset)
+    print(confint(rich_600_avg, full = FALSE))}
+```
+
+## appendix S9
+```{r temporal-models, echo=TRUE}
+m_rich_month <- glmer(detected_species ~ Month + (1 | Code), data = rich1_data, family = poisson)
+m_n_month <- glmer(cbind(Soil_occupied, Total_tubes - Soil_occupied) ~ Month + (1 | Code), data = d1km, family = binomial)
+m_b_month <- glmer.nb(Brood_cells ~ Month + (1 | Code), data = d1km)
+m_c_month <- lmerTest::lmer(sqrt_cells ~ Month + (1 | Code),data = d1km, REML = FALSE)
+VarCorr(m_b_month)
+isSingular(m_b_month)
+VarCorr(m_c_month)
+isSingular(m_c_month)
+coef(summary(m_rich_month))
+coef(summary(m_n_month))
+coef(summary(m_b_month))
+coef(summary(m_c_month))
+```
+```{r export-figures, include=FALSE}
+ggsave("figure1.pdf",plot = fig1, path = fig_dir, width = 6.5, height = 3, units = "in")
+ggsave("Figure2.pdf",plot = fig2, path = fig_dir, width = 10, height = 10, units = "in",device = cairo_pdf)
+ggsave("Figure3.pdf", plot = fig3, path = fig_dir,width = 9, height = 4, units = "in", device = cairo_pdf)
+ggsave("Figure4.pdf", plot = fig4, path = fig_dir,width = 9, height = 3.2, units = "in", device = cairo_pdf)
+ggsave("Appendix_S4.pdf", plot = fig_s4, path = fig_dir,width = 12, height = 3, units = "in", device = cairo_pdf)
+ggsave("Appendix_S5.pdf", plot = fig_s5, path = fig_dir,width = 9, height = 8.5, units = "in", device = cairo_pdf)
+ggsave("Appendix_S7a.pdf", plot = fig_s7a, path = fig_dir,width = 12, height = 3.5, units = "in", device = cairo_pdf)
+cairo_pdf(file.path(fig_dir, "Appendix_S7b.pdf"), width = 6, height = 6)
+corrplot::corrplot(corr_mat, method = "color", type = "upper",
+  col = colorRampPalette(c("#2166AC", "#F7F7F7", "#B2182B"))(200),
+  addCoef.col = "black", number.cex = 0.8,
+  tl.col = "black", tl.srt = 45, tl.cex = 0.85)
+dev.off()
+```
+
+
+## Session information
+
+<details>
+<summary>R and package versions</summary>
+
+```{r session-info}
+sessionInfo()
+```
+
+</details>
